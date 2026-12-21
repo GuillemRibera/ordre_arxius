@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""endreca — endreça automàticament la carpeta on es troba aquest fitxer.
+
+Ús:
+  ./endreca                    endreça la carpeta on està l'script
+  ./endreca --dry-run          mostra el pla sense copiar ni moure res
+  ./endreca --model NAME       força un model d'Ollama (per defecte qwen2.5:7b)
+  ./endreca --source DIR       sobreescriu la carpeta origen (opcional)
+
+Només es llegeixen metadades: nom, extensió, mida i data. Mai el contingut.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import shutil
+import sys
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+SCRIPT_PATH = Path(__file__).resolve()
+DEFAULT_SOURCE = SCRIPT_PATH.parent
+
+BACKUP_DIR_NAME = "Còpia de seguretat"
+REPORT_DIR_NAME = "Informe final"
+DOC_DIR_NAME = "Documentació"
+GENERATED_TOP_DIRS = {"Documents", "Imatges", "Música", "Altres"}
+SKIP_DIR_NAMES = {BACKUP_DIR_NAME, REPORT_DIR_NAME, DOC_DIR_NAME, ".git"}
+SKIP_FILE_NAMES = {".gitignore", ".gitattributes", ".gitmodules"}
+
+DEFAULT_MODEL = "qwen2.5:7b"
+DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+TAG_TIMEOUT = 3
+GEN_TIMEOUT = 120
+
+EXT_MAP: dict[str, tuple[str, Optional[str]]] = {
+    # Documents / Text
+    ".txt": ("Documents", "Text"),
+    ".text": ("Documents", "Text"),
+    ".md": ("Documents", "Text"),
+    ".markdown": ("Documents", "Text"),
+    ".odt": ("Documents", "Text"),
+    ".doc": ("Documents", "Text"),
+    ".docx": ("Documents", "Text"),
+    ".rtf": ("Documents", "Text"),
+    ".tex": ("Documents", "Text"),
+    ".pdf": ("Documents", "Text"),
+    ".epub": ("Documents", "Text"),
+    ".pages": ("Documents", "Text"),
+    # Documents / Presentacions
+    ".ppt": ("Documents", "Presentacions"),
+    ".pptx": ("Documents", "Presentacions"),
+    ".odp": ("Documents", "Presentacions"),
+    ".key": ("Documents", "Presentacions"),
+    # Documents / Fulls de càlcul
+    ".xls": ("Documents", "Fulls de càlcul"),
+    ".xlsx": ("Documents", "Fulls de càlcul"),
+    ".ods": ("Documents", "Fulls de càlcul"),
+    ".csv": ("Documents", "Fulls de càlcul"),
+    ".tsv": ("Documents", "Fulls de càlcul"),
+    ".numbers": ("Documents", "Fulls de càlcul"),
+    # Imatges
+    ".jpg": ("Imatges", None),
+    ".jpeg": ("Imatges", None),
+    ".png": ("Imatges", None),
+    ".gif": ("Imatges", None),
+    ".bmp": ("Imatges", None),
+    ".tif": ("Imatges", None),
+    ".tiff": ("Imatges", None),
+    ".webp": ("Imatges", None),
+    ".svg": ("Imatges", None),
+    ".ico": ("Imatges", None),
+    ".heic": ("Imatges", None),
+    ".heif": ("Imatges", None),
+    ".raw": ("Imatges", None),
+    ".cr2": ("Imatges", None),
+    ".nef": ("Imatges", None),
+    # Música
+    ".mp3": ("Música", None),
+    ".wav": ("Música", None),
+    ".flac": ("Música", None),
+    ".aac": ("Música", None),
+    ".ogg": ("Música", None),
+    ".oga": ("Música", None),
+    ".m4a": ("Música", None),
+    ".wma": ("Música", None),
+    ".aiff": ("Música", None),
+    ".aif": ("Música", None),
+    ".opus": ("Música", None),
+    ".mid": ("Música", None),
+    ".midi": ("Música", None),
+}
+
+ALLOWED: dict[str, set[Optional[str]]] = {
+    "Documents": {"Text", "Presentacions", "Fulls de càlcul"},
+    "Imatges": {None},
+    "Música": {None},
+    "Altres": {None},
+}
+
+
+@dataclass
+class Item:
+    src: Path
+    rel: Path
+    category: str
+    subcategory: Optional[str]
+    yyyy_mm: str
+    date_source: str
+    decision: str
+    reason: str = ""
+    dest: Optional[Path] = None
+    status: str = "pendent"
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def normalize_model(name: str) -> str:
+    name = name.strip()
+    return name if ":" in name else name + ":latest"
+
+
+def normalize_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    return url if "://" in url else "http://" + url
+
+
+def http_json(url: str, payload: Optional[dict[str, Any]] = None,
+              timeout: int = TAG_TIMEOUT) -> Any:
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST" if payload is not None else "GET",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def ollama_tags(base_url: str) -> Optional[dict[str, Any]]:
+    try:
+        result = http_json(f"{base_url}/api/tags", timeout=TAG_TIMEOUT)
+        return result if isinstance(result, dict) else {}
+    except Exception as exc:  # noqa: BLE001 - qualsevol error = servei no disponible
+        log(f"[avis] No s'ha pogut contactar amb Ollama: {exc}")
+        return None
+
+
+def available_models(tags: dict[str, Any]) -> set[str]:
+    models: set[str] = set()
+    for entry in tags.get("models", []) or []:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            models.add(normalize_model(entry["name"]))
+    return models
+
+
+def ollama_generate(base_url: str, model: str, prompt: str,
+                    temperature: float = 0.1) -> Optional[str]:
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": temperature},
+    }
+    try:
+        result = http_json(f"{base_url}/api/generate", payload=payload,
+                           timeout=GEN_TIMEOUT)
+        text = result.get("response") if isinstance(result, dict) else None
+        return text.strip() if isinstance(text, str) and text.strip() else None
+    except Exception as exc:  # noqa: BLE001 - degradem sense trencar el bot
+        log(f"[avis] Ollama no ha pogut respondre: {exc}")
+        return None
+
+
+def date_parts(path: Path) -> tuple[str, str, str, str]:
+    stat = path.stat()
+    timestamp = getattr(stat, "st_birthtime", None)
+    if timestamp is None:
+        timestamp = stat.st_mtime
+        source = "mtime"
+    else:
+        source = "birth"
+    moment = datetime.fromtimestamp(timestamp)
+    year = f"{moment.year:04d}"
+    month = f"{moment.month:02d}"
+    return year, month, f"{year}/{month}", source
+
+
+def should_skip_dir(path: Path, source: Path) -> bool:
+    if path.name in SKIP_DIR_NAMES:
+        return True
+    resolved_source = source.resolve()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if resolved in {
+        (source / BACKUP_DIR_NAME).resolve(),
+        (source / REPORT_DIR_NAME).resolve(),
+        (source / DOC_DIR_NAME).resolve(),
+    }:
+        return True
+    if path.parent.resolve() == resolved_source and path.name in GENERATED_TOP_DIRS:
+        return True
+    return False
+
+
+def collect_files(source: Path, script_path: Path) -> tuple[list[Path], list[Path]]:
+    files: list[Path] = []
+    directories: list[Path] = []
+    for root, dirnames, filenames in os.walk(source):
+        root_path = Path(root)
+        kept: list[str] = []
+        for name in dirnames:
+            candidate = root_path / name
+            if should_skip_dir(candidate, source):
+                continue
+            kept.append(name)
+            directories.append(candidate)
+        dirnames[:] = kept
+
+        for name in filenames:
+            candidate = root_path / name
+            if name in SKIP_FILE_NAMES:
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            try:
+                if candidate.resolve() == script_path:
+                    continue
+            except OSError:
+                pass
+            files.append(candidate)
+    return files, directories
+
+
+def parse_classifications(text: Optional[str], count: int) -> list[Optional[dict[str, Any]]]:
+    result: list[Optional[dict[str, Any]]] = [None] * count
+    if not text:
+        return result
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned[3:].strip()
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+        cleaned = cleaned.strip("`").strip()
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+    if start < 0 or end <= start:
+        return result
+    try:
+        data = json.loads(cleaned[start:end + 1])
+    except json.JSONDecodeError:
+        return result
+    if not isinstance(data, list):
+        return result
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        index = entry.get("index")
+        if isinstance(index, bool) or not isinstance(index, int):
+            continue
+        if 1 <= index <= count:
+            result[index - 1] = entry
+    return result
+
+
+def classify_unknown(base_url: str, model: str,
+                     unknown: list[tuple[Path, Path, str, str, str]]
+                     ) -> list[Optional[dict[str, Any]]]:
+    lines = []
+    for index, (path, rel, yyyy_mm, date_source, ext) in enumerate(unknown, 1):
+        stat = path.stat()
+        lines.append(
+            f'{index}. nom="{path.name}" | extensió="{ext or "(cap)"}" | '
+            f'ruta="{rel.as_posix()}" | mida={stat.st_size} bytes | '
+            f'any/mes={yyyy_mm} | font_data={date_source}'
+        )
+    prompt = (
+        "Ets un classificador de fitxers. No llegeixis contingut: només tens metadades. "
+        "Classifica cada element en una d'aquestes opcions:\n"
+        "- Documents -> subcategoria Text, Presentacions o Fulls de càlcul\n"
+        "- Imatges -> sense subcategoria\n"
+        "- Música -> sense subcategoria\n"
+        "- Altres -> sense subcategoria, quan no sigui clar\n\n"
+        "Torna NOMÉS un array JSON vàlid, sense markdown ni explicacions, amb un objecte "
+        "per element en el mateix ordre:\n"
+        '[{"index":1,"category":"Documents","subcategory":"Text","confident":true}, ...]\n'
+        "subcategory ha de ser null per a Imatges, Música i Altres. Si no està clar, "
+        'posa category="Altres", subcategory=null i confident=false.\n\n'
+        "Elements:\n" + "\n".join(lines)
+    )
+    text = ollama_generate(base_url, model, prompt, temperature=0.1)
+    parsed = parse_classifications(text, len(unknown))
+    return parsed
+
+
+def interpret_classification(entry: Optional[dict[str, Any]]
+                             ) -> tuple[str, Optional[str], str]:
+    if not isinstance(entry, dict):
+        return "Altres", None, "sense resposta vàlida d'Ollama"
+    category = entry.get("category")
+    subcategory = entry.get("subcategory")
+    confident = entry.get("confident")
+    category = category if isinstance(category, str) else None
+    if subcategory == "":
+        subcategory = None
+    subcategory = subcategory if isinstance(subcategory, str) else None
+
+    if category not in ALLOWED:
+        return "Altres", None, f"categoria no vàlida '{category}'"
+    if subcategory not in ALLOWED[category]:
+        if category == "Documents":
+            return "Altres", None, f"subcategoria no vàlida '{subcategory}'"
+        subcategory = None
+    if confident is False:
+        return "Altres", None, "el model no va ser concloent"
+    return category, subcategory, "classificat per Ollama"
+
+
+def build_plan(source: Path, files: list[Path], base_url: str,
+               model: str, ollama_up: bool) -> list[Item]:
+    items: list[Item] = []
+    unknown: list[tuple[Path, Path, str, str, str]] = []
+
+    for path in sorted(files, key=lambda p: p.relative_to(source).as_posix().lower()):
+        rel = path.relative_to(source)
+        extension = path.suffix.lower()
+        try:
+            year, month, yyyy_mm, date_source = date_parts(path)
+        except OSError as exc:
+            log(f"[avis] No s'ha pogut llegir la data de {rel}: {exc}. S'ignora.")
+            continue
+        if extension in EXT_MAP:
+            category, subcategory = EXT_MAP[extension]
+            items.append(Item(
+                src=path, rel=rel, category=category, subcategory=subcategory,
+                yyyy_mm=yyyy_mm, date_source=date_source, decision="mapa",
+                reason=f"extensió {extension or '(cap)'}",
+            ))
+        else:
+            unknown.append((path, rel, yyyy_mm, date_source, extension))
+
+    if unknown:
+        log(f"Consultant Ollama per {len(unknown)} fitxers amb extensió desconeguda...")
+        responses = classify_unknown(base_url, model, unknown) if ollama_up else [None] * len(unknown)
+        for (path, rel, yyyy_mm, date_source, extension), response in zip(unknown, responses):
+            category, subcategory, reason = interpret_classification(response)
+            if category == "Altres" and not ollama_up:
+                decision = "sense-ollama"
+                reason = "Ollama no disponible: fallback a Altres"
+            elif category == "Altres":
+                decision = "ollama-fallback"
+            else:
+                decision = "ollama"
+            items.append(Item(
+                src=path, rel=rel, category=category, subcategory=subcategory,
+                yyyy_mm=yyyy_mm, date_source=date_source, decision=decision,
+                reason=f"{reason} | extensió {extension or '(cap)'}",
+            ))
+
+    for item in items:
+        parts: list[str] = [item.category]
+        if item.subcategory:
+            parts.append(item.subcategory)
+        parts.extend(item.yyyy_mm.split("/"))
+        parts.append(item.src.name)
+        canonical = source.joinpath(*parts)
+        if item.src.resolve() == canonical.resolve():
+            item.dest = item.src
+            item.status = "ja al lloc"
+        else:
+            item.dest = unique_dest(canonical)
+    return items
+
+
+def unique_dest(destination: Path) -> Path:
+    if not destination.exists():
+        return destination
+    parent = destination.parent
+    stem = destination.stem
+    suffix = destination.suffix
+    counter = 1
+    while True:
+        candidate = parent / f"{stem} ({counter}){suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def unique_backup_dir(source: Path, timestamp: str) -> Path:
+    base = source / BACKUP_DIR_NAME
+    candidate = base / timestamp
+    counter = 1
+    while candidate.exists():
+        candidate = base / f"{timestamp}-{counter}"
+        counter += 1
+    candidate.mkdir(parents=True)
+    return candidate
+
+
+def make_backup(source: Path, files: list[Path], directories: list[Path],
+                timestamp: str) -> Path:
+    root = unique_backup_dir(source, timestamp)
+    for directory in directories:
+        (root / directory.relative_to(source)).mkdir(parents=True, exist_ok=True)
+    for path in files:
+        target = root / path.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+    with (root / "copia.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["origen", "copia"])
+        for path in files:
+            rel = path.relative_to(source).as_posix()
+            writer.writerow([rel, (root / rel).relative_to(source).as_posix()])
+    return root
+
+
+def apply_moves(items: list[Item]) -> tuple[int, int, list[tuple[Item, str]]]:
+    moved = 0
+    already = 0
+    errors: list[tuple[Item, str]] = []
+    for item in items:
+        if item.status == "ja al lloc" or item.dest is None:
+            already += 1
+            continue
+        if item.dest.exists():
+            item.dest = unique_dest(item.dest)
+        try:
+            item.dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(item.src), str(item.dest))
+            item.status = "mogut"
+            moved += 1
+        except Exception as exc:  # noqa: BLE001 - informem i seguim
+            item.status = "error"
+            errors.append((item, str(exc)))
+    return moved, already, errors
+
+
+def write_report(source: Path, items: list[Item], errors: list[tuple[Item, str]],
+                 backup_root: Path, model: str, ollama_up: bool,
+                 timestamp: str, base_url: str) -> tuple[Path, Path]:
+    report_dir = source / REPORT_DIR_NAME
+    report_dir.mkdir(parents=True, exist_ok=True)
+    markdown_path = report_dir / f"informe_{timestamp}.md"
+    csv_path = report_dir / f"moviments_{timestamp}.csv"
+
+    counts = {
+        "Pla": len(items),
+        "Moguts": sum(1 for item in items if item.status == "mogut"),
+        "Ja al lloc": sum(1 for item in items if item.status == "ja al lloc"),
+        "Errors": len(errors),
+        "Per mapa d'extensions": sum(1 for item in items if item.decision == "mapa"),
+        "Per Ollama": sum(1 for item in items if item.decision == "ollama"),
+        "Fallback d'Ollama": sum(1 for item in items if item.decision == "ollama-fallback"),
+        "Sense Ollama": sum(1 for item in items if item.decision == "sense-ollama"),
+    }
+    lines = [
+        "# Informe final",
+        "",
+        f"- Data: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- Origen: `{source}`",
+        f"- Còpia de seguretat: `{backup_root.relative_to(source).as_posix()}/`",
+        f"- Model Ollama: `{model}`",
+        f"- Estat d'Ollama: {'disponible' if ollama_up else 'no disponible'}",
+        "",
+        "## Resum",
+        "",
+    ]
+    lines.extend(f"- {key}: {value}" for key, value in counts.items())
+
+    if errors:
+        lines += ["", "## Errors", ""]
+        lines.extend(f"- `{item.rel.as_posix()}`: {message}" for item, message in errors)
+
+    changed = [item for item in items if item.decision != "mapa"]
+    if changed:
+        lines += ["", "## Fitxers consultats / en dubte", ""]
+        for item in changed:
+            lines.append(
+                f"- `{item.rel.as_posix()}` -> `{item.category}"
+                f"{'/' + item.subcategory if item.subcategory else ''}` "
+                f"({item.decision}: {item.reason})"
+            )
+
+    base_text = "\n".join(lines)
+
+    commentary: Optional[str] = None
+    if ollama_up:
+        prompt = (
+            "Redacta un comentari breu en català, de màxim 10 línies, sobre el resultat "
+            "d'un endreçament de fitxers. No inventis dades ni afegeixxis fitxers que no "
+            "apareguin al resum. Comenta especialment els fitxers classificats per Ollama "
+            "o que han acabat a Altres. Resum:\n"
+            + "\n".join(f"{key}: {value}" for key, value in counts.items())
+            + "\n\nFitxers en dubte:\n"
+            + ("\n".join(
+                f"{item.rel.as_posix()} -> {item.category} ({item.reason})"
+                for item in changed
+            ) if changed else "Cap")
+        )
+        commentary = ollama_generate(base_url, model, prompt, temperature=0.3)
+
+    final_text = base_text + "\n\n## Comentari del model\n\n"
+    if commentary:
+        final_text += commentary + "\n"
+    else:
+        final_text += (
+            "No s'ha obtingut cap comentari del model "
+            "(servei no disponible o resposta no vàlida). "
+            "La classificació determinista s'ha aplicat igualment.\n"
+        )
+    markdown_path.write_text(final_text, encoding="utf-8")
+
+    with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "origen", "desti", "categoria", "subcategoria", "criteri",
+            "data_any_mes", "font_data", "motiu", "estat",
+        ])
+        for item in items:
+            writer.writerow([
+                item.rel.as_posix(),
+                item.dest.relative_to(source).as_posix() if item.dest else "",
+                item.category,
+                item.subcategory or "",
+                item.decision,
+                item.yyyy_mm,
+                item.date_source,
+                item.reason,
+                item.status,
+            ])
+    return markdown_path, csv_path
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Endreça automàticament la carpeta on es troba l'script."
+    )
+    parser.add_argument(
+        "--source", type=Path, default=DEFAULT_SOURCE,
+        help="Carpeta a endreçar (per defecte, la de l'script).",
+    )
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL,
+        help=f"Model d'Ollama (per defecte: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--ollama-url", default=DEFAULT_OLLAMA_URL,
+        help="URL base d'Ollama (per defecte http://127.0.0.1:11434 o $OLLAMA_HOST).",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Mostra el pla sense copiar ni moure res.",
+    )
+    args = parser.parse_args(argv)
+
+    source = args.source.resolve()
+    if not source.is_dir():
+        log(f"[error] La carpeta origen no existeix: {source}")
+        return 2
+
+    base_url = normalize_url(args.ollama_url)
+    tags = ollama_tags(base_url)
+    ollama_up = tags is not None
+    if ollama_up:
+        models = available_models(tags)
+        if normalize_model(args.model) not in models:
+            available = ", ".join(sorted(models)) if models else "(cap)"
+            log(f"[error] El model '{args.model}' no està instal·lat a Ollama.")
+            log(f"        Models disponibles: {available}")
+            log(f"        Instal·la'l amb: ollama pull {args.model}")
+            return 2
+    else:
+        log("[avis] Ollama no està disponible: els fitxers desconeguts aniran a Altres.")
+
+    files, directories = collect_files(source, SCRIPT_PATH)
+    if not files:
+        log("No hi ha fitxers a endreçar.")
+        return 0
+
+    log(f"Origen: {source}")
+    log(f"Model: {args.model}")
+    log(f"Fitxers trobats: {len(files)}")
+    items = build_plan(source, files, base_url, args.model, ollama_up)
+
+    log("")
+    log("--- Pla d'endreçament ---")
+    for item in items:
+        destination = item.dest.relative_to(source).as_posix() if item.dest else "?"
+        label = f"{item.category}/{item.subcategory}" if item.subcategory else item.category
+        log(f"  {item.rel.as_posix()} -> {destination}  [{label}] ({item.decision})")
+    log("--- Fi del pla ---")
+    log("")
+
+    if args.dry_run:
+        log("Mode simulació: no s'ha copiat ni mogut res.")
+        return 0
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_root = make_backup(source, files, directories, timestamp)
+    log(f"Còpia de seguretat creada: {backup_root}")
+
+    moved, already, errors = apply_moves(items)
+    report_md, report_csv = write_report(
+        source, items, errors, backup_root, args.model, ollama_up, timestamp, base_url
+    )
+
+    log("")
+    log("=== Resultat ===")
+    log(f"  Moguts: {moved}")
+    log(f"  Ja al lloc: {already}")
+    log(f"  Errors: {len(errors)}")
+    log(f"  Informe: {report_md}")
+    log(f"  Moviments: {report_csv}")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
